@@ -440,9 +440,9 @@ function workspace(db) {
       });
       return { pending: true };
     }
-    if (old?.deleted_at != null && !['RESTORE'].includes(data.kind)) reject('failed-precondition', 'IN_TRASH');
-    if (data.kind === 'RESTORE' && old?.deleted_at == null) reject('failed-precondition', 'NOT_IN_TRASH');
     if (['TRASH', 'RESTORE'].includes(data.kind)) check(['CATEGORY', 'TASK', 'SUBTASK'].includes(type));
+    if (old?.deleted_at != null && !['RESTORE'].includes(data.kind)) reject('failed-precondition', 'IN_TRASH');
+    if (data.kind === 'RESTORE' && must(old).deleted_at == null) reject('failed-precondition', 'NOT_IN_TRASH');
 
     if (data.kind === 'CREATE' && type === 'PARTICIPANT' && old) return { revision: old.revision, seq: seq - 1 };
     if (data.kind === 'CREATE') {

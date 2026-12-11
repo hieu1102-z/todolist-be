@@ -440,6 +440,7 @@ if (process.env.FIRESTORE_EMULATOR_HOST) {
     assert.equal((await call(viewer, 'SNAPSHOT', { section: 'TASK' })).rows.length, 0);
     assert.equal((await call(viewer, 'SNAPSHOT', { section: 'SUBTASK' })).rows.length, 0);
     const restored = await call(editor, 'RESTORE', task({ base_revision: trashed.revision }));
+    await assert.rejects(call(editor, 'RESTORE', task({ base_revision: trashed.revision })), business('NOT_IN_TRASH'));
     assert.ok((await taskRef().collection('subtasks').doc(sid).get()).data().deleted_at);
     await assert.rejects(call(editor, 'PURGE', { ...child, base_revision: subtrash.revision, payload: null }),
       business('PERMISSION_DENIED'));
@@ -470,6 +471,8 @@ if (process.env.FIRESTORE_EMULATOR_HOST) {
     for (const job of (await db.collection('cleanupJobs').get()).docs) await service.cleanup(job.id);
     assert.equal((await call(owner, 'PURGE', purge)).ok, true);
     assert.equal((await taskRef().get()).exists, false);
+    await assert.rejects(call(owner, 'RESTORE', task({ base_revision: purge.base_revision })), business('NOT_FOUND'));
+    await assert.rejects(call(viewer, 'RESTORE', task({ base_revision: purge.base_revision })), business('PERMISSION_DENIED'));
     assert.equal((await taskRef().collection('subtasks').get()).empty, true);
     assert.deepEqual(await call(owner, 'CREATE', payload), first);
     assert.equal((await taskRef().get()).exists, false);
