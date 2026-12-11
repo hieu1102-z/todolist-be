@@ -170,6 +170,38 @@ if (process.env.FIRESTORE_EMULATOR_HOST) {
       business('SNAPSHOT_CHANGED'));
   });
 
+  test('a recipient receives a new invitation after declining the first', async () => {
+    const invitee = 'reinvite-test';
+    const categoryId = randomUUID();
+    const first = randomUUID();
+    const second = randomUUID();
+    const firstOperation = randomUUID();
+    const secondOperation = randomUUID();
+    const category = { category_id: categoryId };
+    const invite = { ...category, role: 'EDITOR', email: invitee + '@example.test' };
+    const inviteeDb = environment.authenticatedContext(invitee).firestore();
+    const signal = doc(inviteeDb, 'accountSignals', invitee);
+    const inbox = async () => Object.fromEntries((await call(invitee, 'INBOX')).items.map(row => [row.id, row.status]));
+
+    await call(owner, 'CREATE', { ...category, entity_type: 'CATEGORY', payload: { name: 'Reinvite test' } });
+    await call(owner, 'INVITE', { ...invite, invitation_id: first, operation_id: firstOperation });
+    assert.deepEqual(await inbox(), { [first]: 'PENDING' });
+    assert.equal((await getDoc(signal)).data().operation_id, firstOperation);
+
+    await call(invitee, 'DECLINE', { ...category, invitation_id: first, base_revision: 1 });
+    assert.deepEqual(await inbox(), { [first]: 'REJECTED' });
+
+    await call(owner, 'INVITE', { ...invite, invitation_id: second, operation_id: secondOperation });
+    assert.equal((await getDoc(signal)).data().operation_id, secondOperation);
+    assert.deepEqual(await inbox(), { [first]: 'REJECTED', [second]: 'PENDING' });
+    await assert.rejects(call(owner, 'INVITE', { ...invite, invitation_id: randomUUID() }),
+      business('INVITATION_ALREADY_PENDING'));
+
+    await call(invitee, 'ACCEPT', { ...category, invitation_id: second, base_revision: 1 });
+    assert.deepEqual(await inbox(), { [first]: 'REJECTED', [second]: 'ACCEPTED' });
+    assert.deepEqual((await call(invitee, 'LIST')).items, [{ id: categoryId, role: 'EDITOR' }]);
+  });
+
   test('sharing, rules, revisions, trash and resumable cleanup on Firestore', async () => {
     await call(owner, 'PROFILE');
     await call(editor, 'PROFILE');
