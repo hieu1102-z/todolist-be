@@ -65,6 +65,17 @@ function name(value, max) {
   check(result.length >= 1 && result.length <= max);
   return result;
 }
+
+function profileName(value) {
+  return typeof value === 'string' ? value.trim().slice(0, 100) : '';
+}
+
+function profileFields(auth, fullName) {
+  return {
+    uid: auth.uid, email: auth.token.email ?? '', full_name: fullName, avatar_url: auth.token.picture ?? null
+  };
+}
+
 function emailKey(value) {
   check(typeof value === 'string' && value.length <= 320 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim()));
   return value.trim().toLowerCase();
@@ -289,6 +300,13 @@ function workspace(db) {
         if (invite.expires_at <= now) reject('failed-precondition', 'INVITATION_EXPIRED');
         revision(invite, data.base_revision);
         const status = { ACCEPT: 'ACCEPTED', DECLINE: 'REJECTED', CANCEL: 'CANCELLED' }[data.kind];
+        const fullName = status === 'ACCEPTED' ? profileName(auth.token.name) : '';
+        const profileRef = fullName ? users.doc(uid) : null;
+        const profile = profileRef && await read(tx, profileRef);
+        if (profileRef && !profileName(profile?.full_name)) {
+          const fields = profile ? { full_name: fullName } : profileFields(auth, fullName);
+          tx.set(profileRef, fields, { merge: true });
+        }
         tx.update(invitations.doc(invite.id), { status, revision: invite.revision + 1,
           invitee_uid: data.kind === 'CANCEL' ? invite.invitee_uid : uid, ...stamp });
         tx.delete(inviteKey(cid, invite.invitee_email_key));
@@ -518,7 +536,7 @@ function workspace(db) {
       const profilesByPath = await readAll(tx, profileRefs);
       const display = profileRefs.map(ref => {
         const profile = profilesByPath.get(ref.path);
-        return { uid: ref.id, full_name: profile?.full_name || 'Thành viên', avatar_url: profile?.avatar_url ?? null };
+        return { uid: ref.id, full_name: profileName(profile?.full_name) || 'Thành viên', avatar_url: profile?.avatar_url ?? null };
       });
       const { cleanup_job, ...publicCategory } = category;
       return { seq, category: publicCategory, role: member.role, rows: visible, profiles: display,
@@ -632,13 +650,10 @@ function workspace(db) {
       try {
         switch (data.kind) {
           case 'PROFILE': {
-            const fields = {
-              uid: auth.uid, email: auth.token.email ?? '', full_name: String(auth.token.name ?? '').slice(0, 100),
-              avatar_url: auth.token.picture ?? null
-            };
             const ref = users.doc(auth.uid);
             await db.runTransaction(async tx => {
               const previous = await read(tx, ref);
+              const fields = profileFields(auth, profileName(auth.token.name) || profileName(previous?.full_name));
               if (!previous || Object.keys(fields).some(key => previous[key] !== fields[key])) tx.set(ref, fields);
             });
             return { ok: true };

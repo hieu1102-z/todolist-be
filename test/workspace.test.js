@@ -24,12 +24,12 @@ if (process.env.FIRESTORE_EMULATOR_HOST) {
   const tid = randomUUID();
   const sid = randomUUID();
   let app, db, service, environment;
-  const auth = (uid, verified = true) => ({
+  const auth = (uid, verified = true, claims = {}) => ({
     uid,
-    token: { email: uid + '@example.test', email_verified: verified, name: uid },
+    token: { email: uid + '@example.test', email_verified: verified, name: uid, ...claims },
     lookupEmail: async email => ({ uid: email.split('@')[0] })
   });
-  const call = (uid, kind, fields = {}, verified = true) => service.call(auth(uid, verified), {
+  const call = (uid, kind, fields = {}, verified = true, claims = {}) => service.call(auth(uid, verified, claims), {
     expected_uid: uid, operation_id: randomUUID(), client_occurred_at: Date.now(), kind, category_id: cid,
     membership_revision: 1, ...fields
   });
@@ -200,6 +200,81 @@ if (process.env.FIRESTORE_EMULATOR_HOST) {
     await call(invitee, 'ACCEPT', { ...category, invitation_id: second, base_revision: 1 });
     assert.deepEqual(await inbox(), { [first]: 'REJECTED', [second]: 'ACCEPTED' });
     assert.deepEqual((await call(invitee, 'LIST')).items, [{ id: categoryId, role: 'EDITOR' }]);
+  });
+
+  test('accepting an invitation publishes the verified profile with the active membership', async () => {
+    const invitee = 'first-profile-invitee';
+    const other = 'wrong-profile-invitee';
+    const categoryId = randomUUID();
+    const category = { category_id: categoryId };
+    const invitationId = randomUUID();
+    const email = invitee + '@example.test';
+    const displayName = 'Nguyễn An';
+    const photoUrl = 'https://example.test/profile.jpg';
+    const claims = { name: displayName, picture: photoUrl };
+    const accept = { ...category, invitation_id: invitationId, base_revision: 1 };
+    const memberSnapshot = { ...category, section: 'MEMBER' };
+    const profileRef = db.collection('users').doc(invitee);
+
+    await call(owner, 'CREATE', { ...category, entity_type: 'CATEGORY', payload: { name: 'Verified profiles' } });
+    await call(owner, 'INVITE', { ...category, invitation_id: invitationId, role: 'EDITOR', email });
+    await assert.rejects(call(invitee, 'INBOX', {}, false), business('EMAIL_NOT_VERIFIED'));
+    await assert.rejects(service.call(null, { kind: 'ACCEPT', ...accept }), business('UNAUTHENTICATED'));
+    await assert.rejects(call(invitee, 'ACCEPT', accept, false, claims), business('INVITATION_EMAIL_MISMATCH'));
+    await assert.rejects(call(other, 'ACCEPT', accept), business('INVITATION_EMAIL_MISMATCH'));
+    await assert.rejects(call(invitee, 'ACCEPT', { ...accept, invitation_id: randomUUID() }, true, claims),
+      business('NOT_FOUND'));
+    await assert.rejects(call(invitee, 'ACCEPT', { ...accept, base_revision: 2 }, true, claims),
+      business('REVISION_CONFLICT'));
+    assert.deepEqual((await call(invitee, 'LIST', {}, false)).items, []);
+    await assert.rejects(call(invitee, 'SNAPSHOT', memberSnapshot, false), business('PERMISSION_DENIED'));
+    assert.equal((await profileRef.get()).exists, false);
+    assert.equal((await db.collection('users').doc(other).get()).exists, false);
+
+    assert.equal((await call(invitee, 'INBOX')).items[0].id, invitationId);
+    const acceptRequest = { ...accept, operation_id: randomUUID(), client_occurred_at: Date.now() };
+    const accepted = await call(invitee, 'ACCEPT', acceptRequest, true, claims);
+    assert.equal(accepted.status, 'ACCEPTED');
+    for (const viewer of [owner, invitee]) {
+      const snapshot = await call(viewer, 'SNAPSHOT', memberSnapshot);
+      assert.equal(snapshot.seq, accepted.seq);
+      const member = snapshot.rows.find(row => row.user_uid === invitee);
+      assert.equal(member.status, 'ACTIVE');
+      assert.equal(member.role, 'EDITOR');
+      assert.deepEqual(snapshot.profiles.find(profile => profile.uid === invitee), {
+        uid: invitee, full_name: displayName, avatar_url: photoUrl
+      });
+    }
+    assert.deepEqual(await call(invitee, 'ACCEPT', acceptRequest, true, claims), accepted);
+    await call(invitee, 'PROFILE', {}, true, { name: '  ' });
+    const snapshot = await call(owner, 'SNAPSHOT', memberSnapshot);
+    assert.equal(snapshot.profiles.find(profile => profile.uid === invitee).full_name, displayName);
+  });
+
+  test('acceptance fills an existing blank profile and keeps the fallback for a nameless member', async () => {
+    const category = { category_id: randomUUID() };
+    const blankProfile = 'blank-profile-invitee';
+    const nameless = 'nameless-invitee';
+    const displayName = 'Trần Bình';
+    const memberSnapshot = { ...category, section: 'MEMBER' };
+    await db.collection('users').doc(blankProfile).set({ uid: blankProfile, full_name: '', avatar_url: null });
+    await call(owner, 'CREATE', { ...category, entity_type: 'CATEGORY', payload: { name: 'Existing blank profile' } });
+    async function acceptAs(uid, name) {
+      const invitationId = randomUUID();
+      await call(owner, 'INVITE', { ...category, invitation_id: invitationId, role: 'VIEWER', email: uid + '@example.test' });
+      await call(uid, 'ACCEPT', { ...category, invitation_id: invitationId, base_revision: 1 }, true, { name });
+    }
+    await acceptAs(blankProfile, displayName);
+    for (const viewer of [owner, blankProfile]) {
+      const snapshot = await call(viewer, 'SNAPSHOT', memberSnapshot);
+      assert.equal(snapshot.profiles.find(profile => profile.uid === blankProfile).full_name, displayName);
+    }
+    await call(blankProfile, 'PROFILE', {}, true, { name: '' });
+    await acceptAs(nameless, undefined);
+    const snapshot = await call(owner, 'SNAPSHOT', memberSnapshot);
+    const names = Object.fromEntries(snapshot.profiles.map(profile => [profile.uid, profile.full_name]));
+    assert.equal(names[blankProfile], displayName);
+    assert.equal(names[nameless], 'Thành viên');
   });
 
   test('sharing, rules, revisions, trash and resumable cleanup on Firestore', async () => {
