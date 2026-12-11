@@ -102,6 +102,8 @@ test('HTTP verifies Firebase ID tokens and rejects invalid sessions', { skip: !e
     const read = { kind: 'LIST', expected_uid: user.localId };
     assert.equal((await request(origin, read)).status, 401);
     assert.equal((await request(origin, read, user.idToken)).status, 200);
+    assert.deepEqual(await request(origin, { ...read, kind: 'INBOX', email_verified: true }, user.idToken),
+      { status: 409, body: { business_code: 'EMAIL_NOT_VERIFIED' } });
     const expired = withClaims(user.idToken, { exp: Math.floor(Date.now() / 1000) - 10 });
     assert.deepEqual(await request(origin, read, expired), { status: 401, body: { business_code: 'TOKEN_EXPIRED' } });
     const foreign = withClaims(user.idToken, { aud: 'demo-other', iss: 'https://securetoken.google.com/demo-other' });

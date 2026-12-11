@@ -5,7 +5,9 @@ service cloud.firestore {
       allow get: if request.auth != null &&
         exists(/databases/$(database)/documents/categories/$(cid)/members/$(request.auth.uid)) &&
         get(/databases/$(database)/documents/categories/$(cid)/members/$(request.auth.uid)).data.status == 'ACTIVE' &&
-        (resource.data.deleted_at == null || resource.data.owner_uid == request.auth.uid);
+        (resource.data.deleted_at == null || resource.data.owner_uid == request.auth.uid) &&
+        (request.auth.token.get('email_verified', false) == true ||
+          (resource.data.owner_uid == request.auth.uid && resource.data.get('is_shared', true) == false));
     }
     match /accountSignals/{uid} {
       allow get: if request.auth != null && request.auth.uid == uid;

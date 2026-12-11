@@ -49,10 +49,17 @@ $projectId = 'your-project-id'
 
 Lệnh deploy đưa Rules và indexes từ repo BE lên project đã chọn. Node.js thay thế hai Cloud Functions cũ; nếu chúng đang phục vụ APK cũ, chỉ gỡ sau khi APK mới đồng bộ qua Render và các yêu cầu dọn đang chờ đã hoàn tất.
 
+## Triển khai khóa chia sẻ theo email
+
+1. Triển khai bản BE cập nhật `is_shared` trong giao dịch thay đổi thành viên. Kiểm tra các Cloud Functions cũ đã ngừng phục vụ lệnh chia sẻ trước khi bổ sung cờ, để chỉ còn backend mới ghi trạng thái thành viên.
+2. Dùng thông tin xác thực Firebase Admin có quyền trên Firestore và đặt `FIREBASE_PROJECT_ID` thành project đang phục vụ ứng dụng. Chạy `npm.cmd run backfill:category-sharing`. Lệnh đối chiếu từng danh mục với thành viên đang hoạt động và có thể chạy lại khi bị gián đoạn.
+3. Triển khai Firestore Rules từ repo BE rồi phát hành Android. Bản Android mới hiển thị trạng thái khóa và tạm dừng hàng đợi theo danh mục. Các bản đã cài trước đó cần cập nhật để ẩn nội dung danh mục đã lưu offline.
+
 ## Hợp đồng HTTP
 
 - GET /healthz trả trạng thái tiến trình. Header `X-Workspace-Features` liệt kê `default-category-v1`, `category-icon-v1` và `sync-metadata-v1`.
 - Gửi `include_sync_metadata: true` trong lệnh `LIST` để lấy thêm `server_seq` của từng danh mục. APK có thể dùng mốc này để bỏ qua snapshot đã tải.
+- Gửi `include_locked: true` trong lệnh `LIST` để nhận mục `{id, access: 'EMAIL_NOT_VERIFIED'}` cho danh mục bị khóa. Kiểm tra thao tác chia sẻ và quyền truy cập danh mục dùng chung dựa trên `email_verified` từ ID token. Yêu cầu bị chặn trả HTTP 409 với `business_code: 'EMAIL_NOT_VERIFIED'`. Thao tác đọc/ghi bị chặn vì cả danh mục dùng chung bị khóa có thêm `category_locked: true`.
 - Trong Render Logs, đối chiếu `workspace_request` và `cleanup_receipt_committed` qua `operation_id`. Dùng `category_hash` cùng `server_seq` để đối chiếu lượt tải ở Android. `auth_ms` đo xác minh Firebase Auth và `firestore_ms` đo phần xử lý nghiệp vụ có truy cập Firestore.
 - Lệnh `ENSURE_DEFAULT_CATEGORY` tạo danh mục ẩn riêng của UID xác thực. `LIST` chỉ trả danh mục đó khi client gửi `include_default: true`. Các danh mục thường tên `to do` vẫn hoạt động như trước.
 - POST /v1/workspace nhận JSON theo cấu trúc lệnh workspace, với Firebase ID token trong Authorization: Bearer <id-token>.

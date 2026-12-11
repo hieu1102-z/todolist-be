@@ -4,15 +4,29 @@ const { randomUUID } = require('node:crypto');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { initializeApp, deleteApp } = require('firebase-admin/app');
-const { getFirestore } = require('firebase-admin/firestore');
+const { FieldValue, getFirestore } = require('firebase-admin/firestore');
 const { doc, getDoc, setDoc } = require('firebase/firestore');
 const { initializeTestEnvironment, assertFails, assertSucceeds } = require('@firebase/rules-unit-testing');
 const { workspace, requireRole, revision, defaultCategoryId } = require('../src/workspace');
+const { backfillCategorySharing } = require('../src/backfill-category-sharing');
 
 test('authorization and optimistic revision reject stale or unauthorized changes', () => {
   assert.throws(() => requireRole({ status: 'ACTIVE', role: 'EDITOR' }, ['OWNER']), { code: 'permission-denied' });
   assert.throws(() => requireRole({ status: 'REMOVED', role: 'OWNER' }), { code: 'permission-denied' });
   assert.throws(() => revision({ revision: 7 }, 6), error => error.details.business_code === 'REVISION_CONFLICT');
+});
+
+test('unverified sharing is blocked before recipient, invitation and operation lookups', async () => {
+  const service = workspace({ collection: () => undefined });
+  const actor = { uid: 'unverified', token: {}, lookupEmail: () => assert.fail('recipient lookup') };
+  const commands = ['INBOX', 'SENT', 'INVITE', 'ACCEPT', 'DECLINE', 'CANCEL', 'LEAVE', 'REMOVE_MEMBER', 'ROLE']
+    .map(kind => ({ kind }));
+  commands.push({ kind: 'CREATE', entity_type: 'PARTICIPANT' }, { kind: 'WITHDRAW', entity_type: 'PARTICIPANT' });
+  for (const command of commands) {
+    await assert.rejects(service.call(actor, { expected_uid: actor.uid, email_verified: true, ...command }), {
+      code: 'failed-precondition', details: { business_code: 'EMAIL_NOT_VERIFIED' }
+    });
+  }
 });
 
 if (process.env.FIRESTORE_EMULATOR_HOST) {
@@ -132,6 +146,101 @@ if (process.env.FIRESTORE_EMULATOR_HOST) {
     assert.equal(category.color, null);
   });
 
+  test('unverified owners, editors and viewers retain membership while access to shared content is blocked', async () => {
+    const sharer = 'verification-owner';
+    const editors = ['verification-editor', 'verification-viewer'];
+    const categoryId = randomUUID();
+    const privateId = defaultCategoryId(sharer);
+    const taskId = randomUUID();
+    const category = { category_id: categoryId };
+    const task = { ...category, entity_type: 'TASK', task_id: taskId, entity_id: taskId, base_revision: 0,
+      operation_id: randomUUID(), client_occurred_at: Date.now(), payload: { title: 'Shared content' } };
+    const catRef = db.doc('categories/' + categoryId);
+    const getCategory = (uid, verified, id = categoryId) => getDoc(doc(
+      environment.authenticatedContext(uid, verified == null ? {} : { email_verified: verified }).firestore(),
+      'categories', id));
+    const locked = error => error.code === 'failed-precondition' && error.details?.category_locked === true &&
+      error.details.business_code === 'EMAIL_NOT_VERIFIED';
+
+    await call(sharer, 'ENSURE_DEFAULT_CATEGORY', { category_id: privateId }, false);
+    await call(sharer, 'CREATE', { ...category, entity_type: 'CATEGORY', payload: { name: 'Verification gate' } }, false);
+    const created = await call(sharer, 'CREATE', task, false);
+    const invitations = [randomUUID(), randomUUID()];
+    await Promise.all(editors.map((uid, i) => call(sharer, 'INVITE', { ...category, invitation_id: invitations[i],
+      email: uid + '@example.test', role: i === 0 ? 'EDITOR' : 'VIEWER' })));
+    assert.equal((await catRef.get()).data().is_shared, false);
+    assert.equal((await call(sharer, 'SNAPSHOT', { ...category, section: 'TASK' }, false)).rows[0].title, 'Shared content');
+    await assertSucceeds(getCategory(sharer, false));
+
+    const acceptOperations = [randomUUID(), randomUUID()];
+    await Promise.all(editors.map((uid, i) => call(uid, 'ACCEPT', { ...category, invitation_id: invitations[i],
+      base_revision: 1, operation_id: acceptOperations[i] })));
+    assert.equal((await catRef.get()).data().is_shared, true);
+    assert.ok(acceptOperations.includes((await db.doc('accountSignals/' + sharer).get()).data().operation_id));
+
+    for (const uid of [sharer, ...editors]) {
+      const visible = (await call(uid, 'LIST', { include_locked: true, include_default: true, include_sync_metadata: true }, false)).items;
+      assert.deepEqual(visible.find(item => item.id === categoryId), { id: categoryId, access: 'EMAIL_NOT_VERIFIED' });
+      assert.ok((await call(uid, 'LIST', {}, false)).items.every(item => item.id !== categoryId));
+      for (const section of ['MEMBER', 'TASK', 'SUBTASK', 'PARTICIPANT', 'REMINDER']) {
+        await assert.rejects(call(uid, 'SNAPSHOT', { ...category, section }, false), locked);
+      }
+      await assert.rejects(call(uid, 'CREATE', { ...task, operation_id: randomUUID() }, false), locked);
+      await assertFails(getCategory(uid, false));
+      await assertFails(getCategory(uid));
+      await assertSucceeds(getCategory(uid, true));
+      assert.equal((await call(uid, 'SNAPSHOT', { ...category, section: 'TASK' })).rows[0].title, 'Shared content');
+    }
+    await assert.rejects(call('verification-outsider', 'SNAPSHOT', { ...category, section: 'TASK' }, false), business('PERMISSION_DENIED'));
+    await assert.rejects(call(sharer, 'CREATE', task, false), locked);
+    assert.deepEqual(await call(sharer, 'CREATE', task), created);
+    await assertSucceeds(getCategory(sharer, false, privateId));
+    const privateTaskId = randomUUID();
+    const privateTask = { ...task, category_id: privateId, operation_id: randomUUID(),
+      task_id: privateTaskId, entity_id: privateTaskId };
+    assert.equal((await call(sharer, 'CREATE', privateTask, false)).revision, 1);
+
+    await call(editors[0], 'LEAVE', category);
+    assert.equal((await catRef.get()).data().is_shared, true);
+    for (const job of (await db.collection('cleanupJobs').where('category_id', '==', categoryId).get()).docs) {
+      await service.cleanup(job.id);
+    }
+    const removeOperation = randomUUID();
+    await call(sharer, 'REMOVE_MEMBER', { ...category, target_uid: editors[1], base_revision: 1, operation_id: removeOperation });
+    assert.equal((await catRef.get()).data().is_shared, false);
+    assert.equal((await db.doc('accountSignals/' + sharer).get()).data().operation_id, removeOperation);
+    await assertSucceeds(getCategory(sharer, false));
+    assert.equal((await call(sharer, 'SNAPSHOT', { ...category, section: 'TASK' }, false)).rows[0].title, 'Shared content');
+    assert.deepEqual(await call(sharer, 'CREATE', task, false), created);
+    for (const job of (await db.collection('cleanupJobs').where('category_id', '==', categoryId).get()).docs) {
+      await service.cleanup(job.id);
+    }
+  });
+
+  test('legacy category backfill preserves access and is safe to repeat', async () => {
+    const uid = 'legacy-shared-owner';
+    const joiner = 'legacy-shared-member';
+    const privateId = randomUUID();
+    const sharedId = randomUUID();
+    const inviteId = randomUUID();
+    const unverifiedDb = environment.authenticatedContext(uid, { email_verified: false }).firestore();
+    await call(uid, 'CREATE', { category_id: privateId, entity_type: 'CATEGORY', payload: { name: 'Legacy personal' } });
+    await call(uid, 'CREATE', { category_id: sharedId, entity_type: 'CATEGORY', payload: { name: 'Legacy shared' } });
+    await call(uid, 'INVITE', { category_id: sharedId, invitation_id: inviteId, email: joiner + '@example.test', role: 'EDITOR' });
+    await call(joiner, 'ACCEPT', { category_id: sharedId, invitation_id: inviteId, base_revision: 1 });
+    for (const categoryId of [privateId, sharedId]) {
+      await db.doc('categories/' + categoryId).update({ is_shared: FieldValue.delete() });
+      await assertFails(getDoc(doc(unverifiedDb, 'categories', categoryId)));
+    }
+    const items = (await call(uid, 'LIST', { include_locked: true }, false)).items;
+    assert.ok(items.some(item => item.id === privateId && item.role === 'OWNER'));
+    assert.deepEqual(items.find(item => item.id === sharedId), { id: sharedId, access: 'EMAIL_NOT_VERIFIED' });
+    assert.ok(await backfillCategorySharing(db) >= 2);
+    assert.equal(await backfillCategorySharing(db), 0);
+    await assertSucceeds(getDoc(doc(unverifiedDb, 'categories', privateId)));
+    await assertFails(getDoc(doc(unverifiedDb, 'categories', sharedId)));
+  });
+
   test('opt-in LIST and consistent snapshots paginate beyond 50 items', async () => {
     const uid = 'pagination-test';
     const ids = Array.from({ length: 53 }, () => randomUUID()).sort();
@@ -220,7 +329,7 @@ if (process.env.FIRESTORE_EMULATOR_HOST) {
     await call(owner, 'INVITE', { ...category, invitation_id: invitationId, role: 'EDITOR', email });
     await assert.rejects(call(invitee, 'INBOX', {}, false), business('EMAIL_NOT_VERIFIED'));
     await assert.rejects(service.call(null, { kind: 'ACCEPT', ...accept }), business('UNAUTHENTICATED'));
-    await assert.rejects(call(invitee, 'ACCEPT', accept, false, claims), business('INVITATION_EMAIL_MISMATCH'));
+    await assert.rejects(call(invitee, 'ACCEPT', accept, false, claims), business('EMAIL_NOT_VERIFIED'));
     await assert.rejects(call(other, 'ACCEPT', accept), business('INVITATION_EMAIL_MISMATCH'));
     await assert.rejects(call(invitee, 'ACCEPT', { ...accept, invitation_id: randomUUID() }, true, claims),
       business('NOT_FOUND'));
@@ -295,15 +404,15 @@ if (process.env.FIRESTORE_EMULATOR_HOST) {
       await assert.rejects(call(owner, 'INVITE', { invitation_id: randomUUID(), role, email: uid + '@example.test' }),
         business('INVITATION_ALREADY_PENDING'));
       await assert.rejects(call(uid, 'ACCEPT', { invitation_id: id, base_revision: 1 }, false),
-        business('INVITATION_EMAIL_MISMATCH'));
+        business('EMAIL_NOT_VERIFIED'));
       const acceptance = { invitation_id: id, base_revision: 1, operation_id: randomUUID(), client_occurred_at: Date.now() };
       await call(uid, 'ACCEPT', acceptance);
       assert.equal((await member(uid).get()).data().role, role);
     }
 
     const anonDb = environment.unauthenticatedContext().firestore();
-    const editorDb = environment.authenticatedContext(editor).firestore();
-    const ownerDb = environment.authenticatedContext(owner).firestore();
+    const editorDb = environment.authenticatedContext(editor, { email_verified: true }).firestore();
+    const ownerDb = environment.authenticatedContext(owner, { email_verified: true }).firestore();
     assert.equal((await call(editor, 'LIST')).items[0].id, cid);
     await assertFails(getDoc(doc(anonDb, 'categories', cid)));
     await assertSucceeds(getDoc(doc(editorDb, 'categories', cid)));

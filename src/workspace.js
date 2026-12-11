@@ -7,6 +7,7 @@ const ROLES = ['OWNER', 'EDITOR', 'VIEWER'];
 const CATEGORY_ICONS = ['plus', 'folder', 'check', 'star', 'book', 'work', 'shopping', 'heart'];
 const TYPES = ['TASK', 'SUBTASK', 'PARTICIPANT', 'REMINDER'];
 const COLLECTIONS = { TASK: 'tasks', SUBTASK: 'subtasks', PARTICIPANT: 'participants', REMINDER: 'reminders' };
+const SHARING_COMMANDS = new Set(['INBOX', 'SENT', 'INVITE', 'ACCEPT', 'DECLINE', 'CANCEL', 'LEAVE', 'REMOVE_MEMBER', 'ROLE']);
 const PAGE = 50;
 const DAY = 86400000;
 
@@ -43,6 +44,30 @@ function defaultCategoryId(uid) {
 
 function isDefaultCategory(category) {
   return category?.name_key === '' && category.id === defaultCategoryId(category.owner_uid);
+}
+
+async function hasActiveNonOwner(tx, categoryRef, ownerUid, excludedUid = null) {
+  // At most the owner and the departing member need to be excluded.
+  const active = await tx.get(categoryRef.collection('members').where('status', '==', 'ACTIVE')
+    .limit(excludedUid == null ? 2 : 3));
+  return active.docs.some(member => member.id !== ownerUid && member.id !== excludedUid);
+}
+
+function hasVerifiedEmail(auth) {
+  return auth.token?.email_verified === true;
+}
+
+async function categoryLocked(tx, ref, category, auth) {
+  if (hasVerifiedEmail(auth) || isDefaultCategory(category)) return false;
+  if (auth.uid !== category.owner_uid) return true;
+  if (typeof category.is_shared === 'boolean') return category.is_shared;
+  return hasActiveNonOwner(tx, ref, category.owner_uid);
+}
+
+async function requireCategoryAccess(tx, ref, category, auth) {
+  if (await categoryLocked(tx, ref, category, auth)) {
+    reject('failed-precondition', 'EMAIL_NOT_VERIFIED', { category_locked: true });
+  }
 }
 
 function canonical(value) {
@@ -181,6 +206,12 @@ function workspace(db) {
       const previous = await read(tx, receipt);
       if (previous) {
         if (previous.digest !== digest) reject('failed-precondition', 'OPERATION_ID_REUSED');
+        if (!hasVerifiedEmail(auth)) {
+          const cat = categories.doc(uuid(data.category_id));
+          const [category, member] = await Promise.all([read(tx, cat), read(tx, cat.collection('members').doc(uid))]);
+          // A completed purge has no category left to authorize. Its receipt still closes the retry.
+          if (category && member?.status === 'ACTIVE') await requireCategoryAccess(tx, cat, category, auth);
+        }
         return previous.result;
       }
       const result = await write(tx, auth, data, now, op);
@@ -195,8 +226,7 @@ function workspace(db) {
     let cid = data.category_id;
     if (['ACCEPT', 'DECLINE', 'CANCEL'].includes(data.kind)) {
       invite = must(await read(tx, invitations.doc(uuid(data.invitation_id))));
-      if (data.kind !== 'CANCEL' && (auth.token.email_verified !== true ||
-          invite.invitee_email_key !== emailKey(auth.token.email))) {
+      if (data.kind !== 'CANCEL' && invite.invitee_email_key !== emailKey(auth.token.email)) {
         reject('permission-denied', 'INVITATION_EMAIL_MISMATCH');
       }
       check(cid == null || cid === invite.category_id);
@@ -205,6 +235,7 @@ function workspace(db) {
     const cat = categories.doc(uuid(cid));
     const memberRef = cat.collection('members').doc(uid);
     const [category, member] = await Promise.all([read(tx, cat), read(tx, memberRef)]);
+    if (category && member?.status === 'ACTIVE') await requireCategoryAccess(tx, cat, category, auth);
     const seq = (category?.server_seq ?? 0) + 1;
     const stamp = { server_seq: seq, server_updated_at: now };
     if (data.kind === 'ENSURE_DEFAULT_CATEGORY') {
@@ -217,7 +248,7 @@ function workspace(db) {
       const creation = db.collection('creationKeys').doc(hash(['CATEGORY', cid]));
       if (member || await read(tx, creation)) reject('already-exists', 'OBJECT_ID_REUSED');
       tx.create(creation, { id: cid });
-      tx.create(cat, { id: cid, owner_uid: uid, name: 'Mặc định', name_key: '', color: null,
+      tx.create(cat, { id: cid, owner_uid: uid, is_shared: false, name: 'Mặc định', name_key: '', color: null,
         deleted_at: null, created_at: now, client_updated_at: millis(data.client_occurred_at), revision: 1, ...stamp });
       tx.create(memberRef, { category_id: cid, user_uid: uid, role: 'OWNER', status: 'ACTIVE',
         joined_at: now, revision: 1, ...stamp });
@@ -234,7 +265,7 @@ function workspace(db) {
       if (category || used) reject('already-exists', 'OBJECT_ID_REUSED');
       tx.create(creation, { id: cid });
       tx.create(key, { category_id: cid });
-      tx.create(cat, { id: cid, owner_uid: uid, color: null, deleted_at: null, created_at: now,
+      tx.create(cat, { id: cid, owner_uid: uid, is_shared: false, color: null, deleted_at: null, created_at: now,
         client_updated_at: millis(data.client_occurred_at), revision: 1, ...fields, ...stamp });
       tx.create(memberRef, { category_id: cid, user_uid: uid, role: 'OWNER', status: 'ACTIVE',
         joined_at: now, revision: 1, ...stamp });
@@ -262,7 +293,7 @@ function workspace(db) {
         ['RESTORE', 'PURGE'].includes(data.kind) && data.entity_type === 'CATEGORY')) {
       reject('failed-precondition', 'CATEGORY_TRASHED');
     }
-    const bump = () => tx.update(cat, stamp);
+    const bump = (fields = {}) => tx.update(cat, { ...stamp, ...fields });
 
     switch (data.kind) {
       case 'INVITE': {
@@ -315,7 +346,10 @@ function workspace(db) {
             joined_at: now, revision: (member?.revision ?? 0) + 1, ...stamp });
         }
         if (status === 'ACCEPTED') sendSignal(tx, uid, now, op);
-        bump();
+        if (status === 'ACCEPTED' && uid !== category.owner_uid) {
+          if (category.is_shared !== true) sendSignal(tx, category.owner_uid, now, op);
+          bump({ is_shared: true });
+        } else bump();
         return { status, seq };
       }
       case 'LEAVE':
@@ -339,15 +373,20 @@ function workspace(db) {
         const related = new Map(pendingByUid.docs.map(doc => [doc.id, doc.data()]));
         if (pendingData?.status === 'PENDING') related.set(pendingData.id, pendingData);
         const status = data.kind === 'ROLE' ? 'ACTIVE' : 'REMOVED';
+        const sharing = status === 'REMOVED' ?
+          { is_shared: await hasActiveNonOwner(tx, cat, category.owner_uid, target) } : {};
         for (const item of related.values()) {
           tx.update(invitations.doc(item.id), { status: 'CANCELLED', revision: item.revision + 1, ...stamp });
           tx.delete(inviteKey(cid, item.invitee_email_key));
         }
         tx.update(targetRef, { role: nextRole, status, revision: targetData.revision + 1, ...stamp });
         sendSignal(tx, target, now, op);
+        if (status === 'REMOVED' && category.is_shared !== sharing.is_shared) {
+          sendSignal(tx, category.owner_uid, now, op);
+        }
         if (status === 'REMOVED' || nextRole === 'VIEWER') {
           const jobId = hash([uid, op]);
-          tx.update(cat, { ...stamp, cleanup_job: jobId });
+          bump({ ...sharing, cleanup_job: jobId });
           tx.create(jobs.doc(jobId), {
             actor: uid, operation_id: op, digest: commandHash(data), category_id: cid,
             kind: 'MEMBER', user_uid: target, remove_reminders: status === 'REMOVED', status: 'PENDING'
@@ -476,6 +515,10 @@ function workspace(db) {
         const { role } = member.data();
         if (!category || (category.deleted_at != null && role !== 'OWNER')) continue;
         if (isDefaultCategory(category) && (data.include_default !== true || category.owner_uid !== uid)) continue;
+        if (await categoryLocked(tx, ref, category, auth)) {
+          if (data.include_locked === true) items.push({ id: ref.id, access: 'EMAIL_NOT_VERIFIED' });
+          continue;
+        }
         const item = { id: ref.id, role };
         if (data.include_sync_metadata === true && Number.isSafeInteger(category.server_seq)) {
           item.server_seq = category.server_seq;
@@ -496,6 +539,7 @@ function workspace(db) {
           category.deleted_at != null && member.role !== 'OWNER') {
         reject('permission-denied', 'PERMISSION_DENIED');
       }
+      await requireCategoryAccess(tx, cat, category, auth);
       if (category.cleanup_job && (await read(tx, jobs.doc(category.cleanup_job)))?.kind !== 'MEMBER') {
         reject('unavailable', 'CATEGORY_BUSY');
       }
@@ -547,7 +591,6 @@ function workspace(db) {
   async function inbox(auth, data, sent) {
     const uid = auth.uid;
     const cid = sent ? uuid(data.category_id) : null;
-    if (!sent && auth.token.email_verified !== true) reject('failed-precondition', 'EMAIL_NOT_VERIFIED');
     return db.runTransaction(async tx => {
       if (sent) {
         const cat = categories.doc(cid);
@@ -639,6 +682,9 @@ function workspace(db) {
       userId(auth.uid);
       check(data && typeof data === 'object' && !Array.isArray(data) && JSON.stringify(data).length <= 65536);
       if (data.expected_uid !== auth.uid) reject('permission-denied', 'ACCOUNT_CHANGED');
+      if (!hasVerifiedEmail(auth) && (SHARING_COMMANDS.has(data.kind) || data.entity_type === 'PARTICIPANT')) {
+        reject('failed-precondition', 'EMAIL_NOT_VERIFIED');
+      }
       if (data.kind === 'INVITE') {
         // Resolve the recipient on the server. Do not accept a client-supplied target UID.
         let target;
@@ -671,4 +717,4 @@ function workspace(db) {
   };
 }
 
-module.exports = { workspace, canonical, requireRole, revision, defaultCategoryId };
+module.exports = { workspace, canonical, requireRole, revision, defaultCategoryId, isDefaultCategory, hasActiveNonOwner };
